@@ -1,6 +1,6 @@
-# Picture Quiz Engine
+# Ugar
 
-A desktop quiz app for competitions, built with Python and PySide6. The host runs everything from a control panel while the audience sees a presentation screen where "?" cards flip open one by one.
+Ugar is a desktop quiz app for competitions, built with Python and PySide6. The host runs everything from a control panel while the audience sees a presentation screen where "?" cards flip open one by one.
 
 ## Features
 
