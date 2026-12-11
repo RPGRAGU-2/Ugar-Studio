@@ -1,6 +1,6 @@
-# Ugar
+# Picture Quiz Engine
 
-Ugar is a desktop quiz app for competitions, built with Python and PySide6. The host runs everything from a control panel while the audience sees a presentation screen where "?" cards flip open one by one.
+A desktop quiz app for competitions, built with Python and PySide6. The host runs everything from a control panel while the audience sees a presentation screen where "?" cards flip open one by one.
 
 ## Features
 
@@ -83,3 +83,11 @@ To back up or move your quiz, copy the `quiz_data` folder.
 - **Python was not found:** install it from python.org and tick "Add python.exe to PATH".
 - **Setup fails:** check your internet connection, delete `.venv` and run again.
 - **Audience sees the control panel:** the display is set to Duplicate; switch to Extend.
+
+## Reliability
+
+- The last 10 versions of decks and teams are kept in `quiz_data/backups/`; damaged files are restored automatically.
+- After an unexpected close, the app offers to restore the competition, paused.
+- Media is checked before every start (or with **Check media**).
+- Events are logged to `quiz_data/logs/events.log`.
+- `reliability.py` must stay beside `quiz.py`. Removed images stay in `quiz_data/images/` so backups remain usable.

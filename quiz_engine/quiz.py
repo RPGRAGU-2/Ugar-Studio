@@ -2,15 +2,18 @@
 import json, math, os, re, shutil, sys, uuid
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QRect, QRectF, QVariantAnimation, QEasingCurve
+from PySide6.QtCore import Qt, QTimer, QUrl, QRect, QRectF, QVariantAnimation, QEasingCurve
 from PySide6.QtGui import (QColor, QFont, QIcon, QImageReader, QKeySequence,
-                           QPainter, QPixmap, QPen, QLinearGradient, QShortcut)
+                           QPainter, QPixmap, QDesktopServices, QPen, QLinearGradient, QShortcut)
 from PySide6.QtWidgets import *
 
 BASE = Path(__file__).resolve().parent / "quiz_data"
 IMAGES = BASE / "images"
 DB = BASE / "quiz.json"
 TEAMS = BASE / "teams.json"
+SESSION = BASE / "session.json"
+from reliability import (Store, log, preflight, read_json, setup_logging,
+                         valid_decks, valid_session, valid_teams, write_json)
 THEME = """
 QWidget { background:#12141f; color:#e8e9f3; font:10pt 'Segoe UI'; }
 QListWidget, QLineEdit, QDoubleSpinBox, QSpinBox, QComboBox {
@@ -177,6 +180,10 @@ class Host(QMainWindow):
         self.setWindowTitle("Quiz host control panel")
         self.resize(1280, 820)
         IMAGES.mkdir(parents=True, exist_ok=True)
+        setup_logging(BASE)
+        log.info("Application started")
+        self.deck_store = Store(DB, valid_decks)
+        self.team_store = Store(TEAMS, valid_teams)
         self.decks = self.load()
         self.steps, self.pos, self.remaining = [], 0, 0
         self.running = self.paused = self.hold = self.scores_up = False
@@ -195,23 +202,20 @@ class Host(QMainWindow):
         app.screenRemoved.connect(lambda _: self.refresh_screens())
         self.refresh_screens()
         self.refresh_decks(0)
+        self.autosave = QTimer(self, interval=1000)
+        self.autosave.timeout.connect(self.save_session)
+        self.autosave.start()
+        QTimer.singleShot(0, self.offer_restore)
 
     # ---------- storage ----------
     def load(self):
-        if not DB.exists():
-            return []
-        try:
-            return json.loads(DB.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            shutil.copy(DB, DB.with_suffix(".broken.json"))
-            QMessageBox.warning(self, "Quiz file damaged",
-                                "A backup was saved as quiz.broken.json.")
-            return []
+        data, note = self.deck_store.load([])
+        if note:
+            QMessageBox.warning(self, "Recovery", note)
+        return data
 
-    def save(self):
-        tmp = DB.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.decks, indent=2), encoding="utf-8")
-        os.replace(tmp, DB)
+    def save(self, minor=False):
+        self.deck_store.save(self.decks, minor)
 
     # ---------- layout ----------
     def button(self, layout, label, slot):
@@ -293,6 +297,11 @@ class Host(QMainWindow):
         self.button(row, "Stop", self.stop)
         col.addLayout(row)
         self.button(col, "Reveal answer now", self.reveal_answer)
+        row = QHBoxLayout()
+        self.button(row, "Check media", lambda: self.check_media(0, False))
+        self.button(row, "Open event log", lambda: QDesktopServices.openUrl(
+            QUrl.fromLocalFile(str(BASE / "logs" / "events.log"))))
+        col.addLayout(row)
         self.team_list = QListWidget()
         self.team_list.setMaximumHeight(130)
         col.addWidget(self.team_list)
@@ -304,10 +313,9 @@ class Host(QMainWindow):
                             ("Scoreboard", self.toggle_scores)):
             self.button(row, label, slot)
         col.addLayout(row)
-        try:
-            self.teams = json.loads(TEAMS.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            self.teams = []
+        self.teams, note = self.team_store.load([])
+        if note:
+            QMessageBox.warning(self, "Recovery", note)
         self.refresh_teams()
         col.addWidget(QLabel("Space: pause. Left/Right: back/next. "
                              "Projector window: Esc closes, F11 fullscreen."))
@@ -356,7 +364,7 @@ class Host(QMainWindow):
             if key == "question":
                 row = self.deck_list.currentRow()
                 self.deck_list.item(row).setText(f"{row + 1}. {value or 'Untitled'}")
-            self.save()
+            self.save(minor=True)
 
     def new_deck(self):
         self.decks.append(dict(question="", answer="", t=3.0, t2=5.0,
@@ -404,7 +412,7 @@ class Host(QMainWindow):
     def delete_file(self, name):
         if name:
             _cache.pop(name, None)
-            (IMAGES / name).unlink(missing_ok=True)
+            # the file stays on disk so that old backups can be restored
 
     def upload(self):
         d = self.deck()
@@ -508,14 +516,16 @@ class Host(QMainWindow):
     # ---------- playback ----------
     def start(self):
         first = max(0, self.deck_list.currentRow())
-        # one step per image, then one for the answer (image index None)
-        self.steps = [(n, i) for n, d in enumerate(self.decks) if n >= first and d["images"]
-                      for i in [*range(len(d["images"]) + 1), None]]
+        if not self.check_media(first):
+            return
+        self.steps = self.build_steps(first)
         if not self.steps:
             QMessageBox.information(self, "Nothing to play",
                                     "Upload images to at least one deck first.")
             return
         self.running, self.paused, self.pos = True, False, 0
+        self.first, self.last_deck = first, None
+        log.info("Competition started at deck %d", first + 1)
         self.left.setEnabled(False)
         self.editor.setEnabled(False)
         self.pause_btn.setText("Pause")
@@ -525,6 +535,13 @@ class Host(QMainWindow):
     def render_step(self):
         n, i = self.steps[self.pos]
         d = self.decks[n]
+        if n != self.last_deck:
+            log.info("Deck changed to %d: %s", n + 1, d["question"])
+            self.last_deck = n
+        if i is None:
+            log.info("Answer revealed for deck %d", n + 1)
+        elif i:
+            log.info("Deck %d: card %d revealed", n + 1, i)
         self.deck_list.setCurrentRow(n)
         title = f"Question {n + 1}: {d['question']}" if d["question"] else f"Question {n + 1}"
         data = dict(heading=title, cards=[x["file"] for x in d["images"]])
@@ -537,11 +554,12 @@ class Host(QMainWindow):
         self.slide_data = data
         for view in (self.preview, self.projector.slide):
             view.show_data(flip=bool(i), **data)
-        self.total = self.remaining = int((d["t2"] if i is None else d["t"]) * 1000)
+        self.total = self.remaining = max(500, int((d["t2"] if i is None else d["t"]) * 1000))
         self.hold = i is None and not self.auto.isChecked()
         if not self.paused and not self.hold:
             self.timer.start(self.remaining)
         self.tick()
+        self.save_session()
 
     def reveal_answer(self):
         if self.running:
@@ -571,7 +589,9 @@ class Host(QMainWindow):
         else:
             self.timer.start(self.remaining)
         self.pause_btn.setText("Resume" if self.paused else "Pause")
+        log.info("Competition %s", "paused" if self.paused else "resumed")
         self.tick()
+        self.save_session()
 
     def tick(self):
         if not self.running:
@@ -589,6 +609,9 @@ class Host(QMainWindow):
     def stop(self, finished=False):
         self.timer.stop()
         self.clock.stop()
+        if self.running:
+            log.info("Competition %s", "finished" if finished else "stopped")
+            SESSION.unlink(missing_ok=True)
         self.running = self.paused = False
         self.left.setEnabled(True)
         self.pause_btn.setText("Pause")
@@ -606,18 +629,21 @@ class Host(QMainWindow):
         for name, score in self.teams:
             self.team_list.addItem(f"{name}:  {score}")
         self.team_list.setCurrentRow(min(row, len(self.teams) - 1))
-        TEAMS.write_text(json.dumps(self.teams), encoding="utf-8")
+        self.team_store.save(self.teams)
 
     def add_team(self):
         name, ok = QInputDialog.getText(self, "New team", "Team name")
         if ok and name.strip():
             self.teams.append([name.strip(), 0])
+            log.info("Team added: %s", name.strip())
             self.refresh_teams(len(self.teams) - 1)
 
     def score(self, sign):
         row = self.team_list.currentRow()
         if row >= 0:
             self.teams[row][1] += sign * self.points.value()
+            log.info("Score %s: %s %+d, total %d", "awarded" if sign > 0 else "deducted",
+                     self.teams[row][0], sign * self.points.value(), self.teams[row][1])
             self.refresh_teams(row)
             if self.scores_up:
                 self.show_scores()
@@ -625,7 +651,7 @@ class Host(QMainWindow):
     def remove_team(self):
         row = self.team_list.currentRow()
         if row >= 0 and QMessageBox.question(self, "Remove team", "Remove this team?") == QMessageBox.Yes:
-            self.teams.pop(row)
+            log.info("Team removed: %s, score %s", *self.teams.pop(row))
             self.refresh_teams(row)
 
     def show_scores(self):
@@ -647,8 +673,88 @@ class Host(QMainWindow):
             self.projector.slide.show_message("Quiz", "Get ready")
 
     def closeEvent(self, event):
+        if self.running and QMessageBox.question(
+                self, "Quit", "A competition is running. Quit? "
+                "You can restore it next time.") != QMessageBox.Yes:
+            event.ignore()
+            return
+        self.save_session()
+        self.autosave.stop()
         self.projector.close()
+        log.info("Application closed")
         super().closeEvent(event)
+
+    # ---------- reliability ----------
+    def build_steps(self, first):
+        # per deck: all hidden (0), reveals 1..n, then the answer (None)
+        return [(n, i) for n, d in enumerate(self.decks) if n >= first and d["images"]
+                for i in [*range(len(d["images"]) + 1), None]]
+
+    def check_media(self, first=0, starting=True):
+        _cache.clear()
+        errors, warnings = preflight(self.decks, IMAGES, first)
+        log.info("Preflight: %d errors, %d warnings", len(errors), len(warnings))
+        report = [f"ERROR  {e}" for e in errors] + [f"Warning  {w}" for w in warnings]
+        for line in report:
+            log.info("Preflight %s", line)
+        if starting and not errors:
+            return True
+        box = QDialog(self)
+        box.setWindowTitle("Preflight report")
+        box.resize(640, 400)
+        layout = QVBoxLayout(box)
+        view = QPlainTextEdit("\n".join(report) or "All checks passed.")
+        view.setReadOnly(True)
+        layout.addWidget(view)
+        ok = QDialogButtonBox.Close
+        buttons = QDialogButtonBox(ok)
+        buttons.rejected.connect(box.reject)
+        if starting:
+            anyway = buttons.addButton("Start anyway", QDialogButtonBox.AcceptRole)
+            anyway.setAutoDefault(False)
+            buttons.accepted.connect(box.accept)
+        layout.addWidget(buttons)
+        return box.exec() == QDialog.Accepted
+
+    def save_session(self):
+        if not self.running:
+            return
+        n, i = self.steps[self.pos]
+        ms = self.remaining if self.paused or self.hold else max(0, self.timer.remainingTime())
+        try:
+            write_json(SESSION, dict(
+                first=self.first, deck=n, card=i, remaining=ms, scores=self.scores_up,
+                casting=self.projector.isVisible(), screen=self.screens.currentIndex(),
+                auto=self.auto.isChecked()))
+        except OSError:
+            log.exception("Could not save the session")
+
+    def offer_restore(self):
+        saved = read_json(SESSION, valid_session)
+        steps = self.build_steps(saved["first"]) if saved else []
+        step = (saved["deck"], saved["card"]) if saved else None
+        if step not in steps or QMessageBox.question(
+                self, "Restore session",
+                f"Restore the unfinished competition at deck {step[0] + 1}?") != QMessageBox.Yes:
+            SESSION.unlink(missing_ok=True)
+            return
+        self.steps, self.first, self.pos = steps, saved["first"], steps.index(step)
+        self.running, self.paused, self.last_deck = True, True, None
+        self.auto.setChecked(saved["auto"])
+        self.left.setEnabled(False)
+        self.editor.setEnabled(False)
+        self.pause_btn.setText("Resume")
+        self.screens.setCurrentIndex(min(saved["screen"], self.screens.count() - 1))
+        if saved["casting"]:
+            self.toggle_cast()
+        self.clock.start()
+        self.render_step()
+        self.remaining = min(saved["remaining"], self.total)
+        if saved["scores"]:
+            self.show_scores()
+        self.tick()
+        self.save_session()
+        log.info("Session restored (paused)")
 
 
 if __name__ == "__main__":
