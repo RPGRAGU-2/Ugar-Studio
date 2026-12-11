@@ -107,6 +107,21 @@ class Store:
         return default, f"{name} was damaged and no usable backup exists."
 
 
+def cards(d):
+    """Common question model: every format becomes a list of cards."""
+    kind = d.get("type", "image")
+    if kind == "image":
+        return [i["file"] for i in d["images"]]
+    if kind == "truefalse":
+        return ["text:True", "text:False"]
+    if kind == "number":
+        return ["text:" + d["question"]] if d["question"].strip() else []
+    lines = [x.strip() for x in d.get("lines", "").splitlines() if x.strip()]
+    if kind == "choice":
+        return [f"text:{chr(65 + i)}. {x}" for i, x in enumerate(lines)]
+    return ["text:" + x for x in lines]
+
+
 def preflight(decks, folder, first=0):
     errors, warnings = [], []
 
@@ -126,9 +141,10 @@ def preflight(decks, folder, first=0):
         for key in ("t", "t2"):
             if not 0.5 <= d[key] <= 600:
                 errors.append(f"{deck}: {key} must be 0.5 to 600 seconds")
-        if not d["images"]:
-            warnings.append(f"{deck}: no images, so it will be skipped")
-        for i, item in enumerate(d["images"], 1):
+        if not cards(d):
+            warnings.append(f"{deck}: no cards, so it will be skipped")
+        used = d["images"] if d.get("type", "image") == "image" else []
+        for i, item in enumerate(used, 1):
             check(item["file"], f"{deck}, image {i} '{item['label']}'")
         if d["answer_image"]:
             check(d["answer_image"], f"{deck}, answer picture")

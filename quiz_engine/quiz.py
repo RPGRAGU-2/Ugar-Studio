@@ -14,6 +14,8 @@ TEAMS = BASE / "teams.json"
 SESSION = BASE / "session.json"
 from reliability import (Store, log, preflight, read_json, setup_logging,
                          valid_decks, valid_session, valid_teams, write_json)
+from competition import Competition
+from reliability import cards
 THEME = """
 QWidget { background:#12141f; color:#e8e9f3; font:10pt 'Segoe UI'; }
 QListWidget, QLineEdit, QDoubleSpinBox, QSpinBox, QComboBox {
@@ -46,6 +48,7 @@ def natural_key(path):
 
 
 class Slide(QWidget):
+    frozen, pending = False, None
     """Card board drawn for both the host preview and the projector."""
 
     def __init__(self):
@@ -62,6 +65,9 @@ class Slide(QWidget):
         self.update()
 
     def show_data(self, flip=False, **data):
+        if self.frozen:
+            self.pending = (flip, data)
+            return
         self.anim.stop()
         self.data, self.flip, self.fraction = data, 1.0, 0.0
         if flip:
@@ -128,7 +134,10 @@ class Slide(QWidget):
             p.drawRoundedRect(card, ch * .08, ch * .08)
             inner = card.adjusted(8, 8, -8, -8).toRect()
             if face:
-                self.draw_image(p, load_pixmap(name), inner)
+                if name.startswith("text:"):
+                    self.text(p, inner, name[5:], ch * .16, "#1b1f3a")
+                else:
+                    self.draw_image(p, load_pixmap(name), inner)
             else:
                 self.text(p, inner, "?", ch * .5, "#ffc857")
                 self.text(p, QRect(inner.x(), inner.y(), inner.width(), int(ch * .14)),
@@ -174,7 +183,7 @@ class Projector(QWidget):
         super().closeEvent(event)
 
 
-class Host(QMainWindow):
+class Host(Competition, QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Quiz host control panel")
@@ -192,7 +201,9 @@ class Host(QMainWindow):
         self.clock = QTimer(self, interval=50)
         self.clock.timeout.connect(self.tick)
         self.projector = Projector(lambda: self.cast_btn.setText("Cast to screen"))
+        self.init_competition(BASE / "rules.json")
         self.build_ui()
+        self.build_extras(Slide)
         self.add_shortcuts(self)
         self.add_shortcuts(self.projector)
         QShortcut(QKeySequence("Esc"), self.projector, self.projector.close)
@@ -306,11 +317,12 @@ class Host(QMainWindow):
         self.team_list.setMaximumHeight(130)
         col.addWidget(self.team_list)
         row = QHBoxLayout()
-        self.points = QSpinBox(minimum=1, maximum=1000, value=10, suffix=" pts")
-        row.addWidget(self.points)
-        for label, slot in (("Award", lambda: self.score(1)), ("Deduct", lambda: self.score(-1)),
-                            ("Add team", self.add_team), ("Remove", self.remove_team),
-                            ("Scoreboard", self.toggle_scores)):
+        self.speed = QCheckBox("Speed bonus")
+        row.addWidget(self.speed)
+        for label, slot in (("Correct", lambda: self.score("correct")),
+                            ("Wrong", lambda: self.score("wrong")),
+                            ("Bonus", lambda: self.score("bonus")), ("Add team", self.add_team),
+                            ("Remove", self.remove_team), ("Scoreboard", self.toggle_scores)):
             self.button(row, label, slot)
         col.addLayout(row)
         self.teams, note = self.team_store.load([])
@@ -336,10 +348,12 @@ class Host(QMainWindow):
         self.deck_list.blockSignals(True)
         self.deck_list.clear()
         for i, d in enumerate(self.decks, 1):
-            self.deck_list.addItem(f"{i}. {d['question'] or 'Untitled'}")
+            self.deck_list.addItem(self.deck_label(i, d))
         row = max(0, min(select, len(self.decks) - 1)) if self.decks else -1
         self.deck_list.setCurrentRow(row)
         self.deck_list.blockSignals(False)
+        self.jump_box.clear()
+        self.jump_box.addItems([f"Q{i}" for i in range(1, len(self.decks) + 1)])
         self.show_deck()
 
     def show_deck(self, *_):
@@ -356,19 +370,21 @@ class Host(QMainWindow):
                 widget.setValue(value)
             widget.blockSignals(False)
         self.refresh_images(0)
+        self.show_extras()
 
     def set_field(self, key, value):
         d = self.deck()
         if d:
             d[key] = value
-            if key == "question":
+            if key in ("question", "round"):
                 row = self.deck_list.currentRow()
-                self.deck_list.item(row).setText(f"{row + 1}. {value or 'Untitled'}")
+                self.deck_list.item(row).setText(self.deck_label(row + 1, d))
             self.save(minor=True)
 
     def new_deck(self):
         self.decks.append(dict(question="", answer="", t=3.0, t2=5.0,
-                               images=[], answer_image=""))
+                               images=[], answer_image="", type="image", lines="",
+                               round=(self.deck() or {}).get("round", "Round 1")))
         self.save()
         self.refresh_decks(len(self.decks) - 1)
         self.question.setFocus()
@@ -447,10 +463,10 @@ class Host(QMainWindow):
         d = self.deck()
         if self.running:
             return
-        if d and 0 <= row < len(d["images"]):
+        if d and cards(d):
             self.preview.show_data(heading=d["question"] or "Untitled",
-                                   cards=[x["file"] for x in d["images"]],
-                                   revealed=row + 1, footer="Preview")
+                                   cards=cards(d),
+                                   revealed=row + 1 if row >= 0 else len(cards(d)), footer="Preview")
         else:
             self.preview.show_message("Preview", "Add a deck and upload images")
 
@@ -544,13 +560,13 @@ class Host(QMainWindow):
             log.info("Deck %d: card %d revealed", n + 1, i)
         self.deck_list.setCurrentRow(n)
         title = f"Question {n + 1}: {d['question']}" if d["question"] else f"Question {n + 1}"
-        data = dict(heading=title, cards=[x["file"] for x in d["images"]])
+        data = dict(heading=f"{d.get('round', 'Round 1')}  ·  {title}", cards=cards(d))
         if i is None:
-            data.update(revealed=len(d["images"]), body=d["answer"] or "(no answer entered)",
+            data.update(revealed=len(cards(d)), body=d["answer"] or "(no answer entered)",
                         image=d["answer_image"], footer="Answer")
         else:
-            data.update(revealed=i, footer=f"{i} of {len(d['images'])} cards revealed")
-        self.scores_up = False
+            data.update(revealed=i, footer=f"{i} of {len(cards(d))} cards revealed")
+        self.scores_up = self.answer_hidden = False
         self.slide_data = data
         for view in (self.preview, self.projector.slide):
             view.show_data(flip=bool(i), **data)
@@ -602,6 +618,8 @@ class Host(QMainWindow):
         if self.hold:
             state, ms = "Waiting for Next", 0
         for view in (self.preview, self.projector.slide):
+            if view.frozen:
+                continue
             view.fraction = 0 if self.scores_up else ms / self.total
             view.update()
         self.status.setText(f"{state}: {ms / 1000:.1f} s left. Answer (host only): {d['answer']}")
@@ -609,6 +627,7 @@ class Host(QMainWindow):
     def stop(self, finished=False):
         self.timer.stop()
         self.clock.stop()
+        self.freeze_btn.setChecked(False)
         if self.running:
             log.info("Competition %s", "finished" if finished else "stopped")
             SESSION.unlink(missing_ok=True)
@@ -637,16 +656,6 @@ class Host(QMainWindow):
             self.teams.append([name.strip(), 0])
             log.info("Team added: %s", name.strip())
             self.refresh_teams(len(self.teams) - 1)
-
-    def score(self, sign):
-        row = self.team_list.currentRow()
-        if row >= 0:
-            self.teams[row][1] += sign * self.points.value()
-            log.info("Score %s: %s %+d, total %d", "awarded" if sign > 0 else "deducted",
-                     self.teams[row][0], sign * self.points.value(), self.teams[row][1])
-            self.refresh_teams(row)
-            if self.scores_up:
-                self.show_scores()
 
     def remove_team(self):
         row = self.team_list.currentRow()
@@ -687,8 +696,8 @@ class Host(QMainWindow):
     # ---------- reliability ----------
     def build_steps(self, first):
         # per deck: all hidden (0), reveals 1..n, then the answer (None)
-        return [(n, i) for n, d in enumerate(self.decks) if n >= first and d["images"]
-                for i in [*range(len(d["images"]) + 1), None]]
+        return [(n, i) for n, d in enumerate(self.decks) if n >= first and cards(d)
+                for i in [*range(len(cards(d)) + 1), None]]
 
     def check_media(self, first=0, starting=True):
         _cache.clear()
